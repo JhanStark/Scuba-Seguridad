@@ -1,4 +1,5 @@
 using module 'ScubaConfig\ScubaConfig.psm1'
+Import-Module (Join-Path -Path $PSScriptRoot -ChildPath "Utility/ScubaLogging.psm1")
 
 function Invoke-SCuBA {
     <#
@@ -291,7 +292,12 @@ function Invoke-SCuBA {
         [ValidateNotNullOrEmpty()]
         [ValidateSet($true, $false)]
         [boolean]
-        $SkipDoH = [ScubaConfig]::ScubaDefault('DefaultSkipDoH')
+        $SkipDoH = [ScubaConfig]::ScubaDefault('DefaultSkipDoH'),
+
+        [Parameter(Mandatory = $false, ParameterSetName = 'Configuration')]
+        [Parameter(Mandatory = $false, ParameterSetName = 'Report')]
+        [switch]
+        $DebugScuba
     )
     process {
         # Retrieve ScubaGear Module versions
@@ -302,6 +308,9 @@ function Invoke-SCuBA {
             Write-Output("SCuBA Gear v$ModuleVersion")
             return
         }
+
+        # Initialize logging flag - actual initialization happens after output folder is created
+        $Script:ScubaLoggingEnabled = $false
 
         # Transform ProductNames into list of all products if it contains wildcard
         if ($ProductNames.Contains('*')){
@@ -430,16 +439,91 @@ function Invoke-SCuBA {
         New-Item -Path $OutFolderPath -Name $($FolderName) -ItemType Directory -ErrorAction 'Stop' | Out-Null
         $OutFolderPath = Join-Path -Path $OutFolderPath -ChildPath $FolderName -ErrorAction 'Stop'
 
+        # Initialize logging for troubleshooting if DebugScuba is enabled
+        # Logs are placed in a DebugLogs subfolder within the output folder
+        if ($DebugScuba) {
+            try {
+                # Create debug logs folder within the output folder
+                $ScubaLogFolder = Join-Path -Path $OutFolderPath -ChildPath "DebugLogs"
+
+                # Initialize logging WITH tracing for detailed logs, transcript will capture the trace
+                Initialize-ScubaLogging -LogPath $ScubaLogFolder -EnableTracing -LogLevel "Debug" -EnableTranscript
+
+                $Script:ScubaLoggingEnabled = $true
+                Write-Output "ScubaGear DEBUG MODE ENABLED - Detailed logging active"
+                Write-Output "Log folder: $ScubaLogFolder"
+                Write-Output "Note: Console output is minimized, detailed trace is in transcript log"
+                Write-ScubaLog -Message "ScubaGear DEBUG MODE ENABLED - Full troubleshooting logging active" -Level "Info" -Source "InvokeScuba" -Data @{
+                    Version = $ModuleVersion
+                    ProductNames = ($ProductNames -join ', ')
+                    Environment = $M365Environment
+                    OutputFolder = $OutFolderPath
+                    LogFolder = $ScubaLogFolder
+                    PerformanceNote = "Debug mode will impact performance - use only for troubleshooting"
+                }
+                Write-ScubaLog -Message "Output folder created successfully" -Level "Debug" -Source "InvokeScuba" -Data @{OutFolderPath = $OutFolderPath}
+
+                # Log cmdlet invocation details to capture how ScubaGear was invoked
+                $InvocationParams = @{}
+                foreach ($key in $PSBoundParameters.Keys) {
+                    # Mask sensitive values for security
+                    if ($key -in @('CertThumbprintParams', 'ClientSecretParams')) {
+                        $InvocationParams[$key] = '***REDACTED***'
+                    }
+                    else {
+                        $InvocationParams[$key] = $PSBoundParameters[$key]
+                    }
+                }
+                Write-ScubaLog -Message "Cmdlet invocation captured" -Level "Info" -Source "InvokeScuba" -Data @{
+                    Command = $MyInvocation.MyCommand.Name
+                    Parameters = $InvocationParams
+                    BoundParameterCount = $PSBoundParameters.Count
+                    InvocationLine = $MyInvocation.Line
+                }
+
+                # Capture environment diagnostics using Get-ScubaRunDetails
+                Write-ScubaLog -Message "Capturing environment diagnostics" -Level "Info" -Source "InvokeScuba"
+                try {
+                    Get-ScubaRunDetails -IncludeLoadedModules -IncludeErrors -ConfiguredOPAPath $ScubaConfig.OPAPath -ErrorAction Stop
+                }
+                catch {
+                    Write-ScubaLog -Message "Failed to capture environment diagnostics: $_" -Level "Warning" -Source "InvokeScuba"
+                }
+            }
+            catch {
+                Write-Warning "Failed to initialize ScubaGear debug logging: $_"
+                Write-Warning "Continuing without advanced logging features..."
+                $Script:ScubaLoggingEnabled = $false
+            }
+        }
+
         # Product Authentication - parameters consolidated into ScubaConfig
+        Write-ScubaLog -Message "Starting product authentication" -Level "Info" -Source "InvokeScuba" -Data @{
+            ProductNames = ($ScubaConfig.ProductNames -join ', ')
+            M365Environment = $ScubaConfig.M365Environment
+            UsesServicePrincipal = ($null -ne $ScubaConfig.AppID)
+        }
+
         $ProdAuthFailed = Invoke-Connection -ScubaConfig $ScubaConfig
         if ($ProdAuthFailed.Count -gt 0) {
+            Write-ScubaLog -Message "Some products failed authentication" -Level "Warning" -Source "InvokeScuba" -Data @{FailedProducts = ($ProdAuthFailed -join ', ')}
             $ScubaConfig.ProductNames = Compare-ProductList -ProductNames $ScubaConfig.ProductNames `
             -ProductsFailed $ProdAuthFailed `
             -ExceptionMessage 'All indicated Products were unable to authenticate'
         }
+        else {
+            Write-ScubaLog -Message "All products authenticated successfully" -Level "Info" -Source "InvokeScuba"
+        }
 
         # Tenant Metadata for the Report
+
+        Write-ScubaLog -Message "Retrieving tenant details" -Level "Info" -Source "InvokeScuba" -Data @{
+            ProductNames = ($ScubaConfig.ProductNames -join ', ')
+            M365Environment = $ScubaConfig.M365Environment
+        }
+
         $TenantDetails = Get-TenantDetail -ProductNames $ScubaConfig.ProductNames -M365Environment $ScubaConfig.M365Environment
+        Write-ScubaLog -Message "Tenant details retrieved successfully" -Level "Debug" -Source "InvokeScuba"
 
         # Generate a GUID to uniquely identify the output JSON
         $Guid = New-Guid -ErrorAction 'Stop'
@@ -447,26 +531,92 @@ function Invoke-SCuBA {
         try {
             # Provider Execution
             # Provider parameters consolidated into ScubaConfig; remaining args passed explicitly
-            $ProdProviderFailed = Invoke-ProviderList -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -Guid $Guid
+            Write-ScubaLog -Message "Starting provider execution" -Level "Info" -Source "InvokeScuba" -Data @{
+                ProductNames = ($ScubaConfig.ProductNames -join ', ')
+                ModuleVersion = $ModuleVersion
+                Guid = $Guid
+            }
+
+            $ProdProviderFailed = if ($DebugScuba) {
+                Trace-ScubaFunction -FunctionName "Invoke-ProviderList" -Parameters @{
+                    ScubaConfig = "[ScubaConfig Object]"
+                    TenantDetails = "[TenantDetails Object]"
+                    ModuleVersion = $ModuleVersion
+                    OutFolderPath = $OutFolderPath
+                    Guid = $Guid
+                } -LogReturnValue $true -ScriptBlock {
+                    Invoke-ProviderList -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -Guid $Guid
+                }
+            }
+            else {
+                Invoke-ProviderList -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -Guid $Guid
+            }
+
             if ($ProdProviderFailed.Count -gt 0) {
+                Write-ScubaLog -Message "Some providers failed to execute" -Level "Warning" -Source "InvokeScuba" -Data @{FailedProducts = ($ProdProviderFailed -join ', ')}
                 $ScubaConfig.ProductNames = Compare-ProductList -ProductNames $ScubaConfig.ProductNames `
                 -ProductsFailed $ProdProviderFailed `
                 -ExceptionMessage 'All indicated Product Providers failed to execute'
             }
+            else {
+                Write-ScubaLog -Message "All providers executed successfully" -Level "Info" -Source "InvokeScuba"
+            }
 
             # OPA Rego invocation
             # Rego parameters consolidated into ScubaConfig; remaining args passed explicitly
-            $ProdRegoFailed = Invoke-RunRego -ScubaConfig $ScubaConfig -ParentPath $ParentPath -OutFolderPath $OutFolderPath
+            Write-ScubaLog -Message "Starting OPA Rego evaluation" -Level "Info" -Source "InvokeScuba" -Data @{
+                ProductNames = ($ScubaConfig.ProductNames -join ', ')
+                OPAPath = $ScubaConfig.OPAPath
+            }
+            $ProdRegoFailed = if ($DebugScuba) {
+                Trace-ScubaFunction -FunctionName "Invoke-RunRego" -Parameters @{
+                    ScubaConfig = "[ScubaConfig Object]"
+                    ParentPath = $ParentPath
+                    OutFolderPath = $OutFolderPath
+                } -ScriptBlock {
+                    Invoke-RunRego -ScubaConfig $ScubaConfig -ParentPath $ParentPath -OutFolderPath $OutFolderPath
+                }
+            }
+            else {
+                Invoke-RunRego -ScubaConfig $ScubaConfig -ParentPath $ParentPath -OutFolderPath $OutFolderPath
+            }
+
             if ($ProdRegoFailed.Count -gt 0) {
+                Write-ScubaLog -Message "Some Rego evaluations failed" -Level "Warning" -Source "InvokeScuba" -Data @{FailedProducts = ($ProdRegoFailed -join ', ')}
+
                 $ScubaConfig.ProductNames = Compare-ProductList -ProductNames $ScubaConfig.ProductNames `
                 -ProductsFailed  $ProdRegoFailed `
                 -ExceptionMessage 'All indicated Product Rego invocations failed'
             }
+            else {
+                Write-ScubaLog -Message "All Rego evaluations completed successfully" -Level "Info" -Source "InvokeScuba"
+
+            }
 
             # Report Creation - using ScubaConfig for most settings
             # Converted back from JSON String for PS Object use
+            Write-ScubaLog -Message "Starting report creation" -Level "Info" -Source "InvokeScuba" -Data @{
+                DarkMode = $DarkMode.IsPresent
+                Quiet = $Quiet.IsPresent
+                KeepIndividualJSON = $KeepIndividualJSON.IsPresent
+            }
+
             $TenantDetails = $TenantDetails | ConvertFrom-Json
-            Invoke-ReportCreation -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -DarkMode:$DarkMode -Quiet:$Quiet
+            if ($DebugScuba) {
+                Trace-ScubaFunction -FunctionName "Invoke-ReportCreation" -Parameters @{
+                    ScubaConfig = "[ScubaConfig Object]"
+                    TenantDetails = "[TenantDetails Object]"
+                    ModuleVersion = $ModuleVersion
+                    OutFolderPath = $OutFolderPath
+                    DarkMode = $DarkMode
+                    Quiet = $Quiet
+                } -ScriptBlock {
+                    Invoke-ReportCreation -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -DarkMode:$DarkMode -Quiet:$Quiet
+                }
+            }
+            else {
+                Invoke-ReportCreation -ScubaConfig $ScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -DarkMode:$DarkMode -Quiet:$Quiet
+            }
 
             $FullNameParams = @{
                 'OutJsonFileName'                  = $ScubaConfig.OutJsonFileName;
@@ -509,6 +659,18 @@ function Invoke-SCuBA {
                 }
             }
             [ScubaConfig]::ResetInstance()
+
+            # Clean up debug logging module
+            if ($DebugScuba -and $Script:ScubaLoggingEnabled) {
+                try {
+                    Write-Output "ScubaGear DEBUG assessment completed successfully"
+                    Write-ScubaLog -Message "ScubaGear DEBUG assessment completed - Check logs in [$OutFolderPath\DebugLogs]" -Level "Info" -Source "InvokeScuba"
+                    Stop-ScubaLogging
+                }
+                catch {
+                    $Script:ScubaLoggingEnabled = $false
+                }
+            }
         }
     }
 }
@@ -623,6 +785,7 @@ function Invoke-ProviderList {
                     'ErrorAction' = 'Stop';
                 }
                 Write-Progress @ProgressParams
+                Write-ScubaLog -Message "Starting provider export: $BaselineName" -Level "Debug" -Source "ProviderList" -Data @{ Product = $Product; N = $N; Total = $Len }
                 try {
                     $RetVal = ""
                     switch ($Product) {
@@ -654,9 +817,14 @@ function Invoke-ProviderList {
                         }
                     }
                     $ProviderJSON += $RetVal
+                    Write-ScubaLog -Message "Provider export succeeded: $BaselineName" -Level "Debug" -Source "ProviderList" -Data @{ Product = $Product }
                 }
                 catch {
                     Write-Warning "Error with the $($BaselineName) Provider: $($_.Exception.Message)`n$($_.ScriptStackTrace)"
+                    Write-ScubaLog -Message "Provider export failed: $BaselineName" -Level "Warning" -Source "ProviderList" -Data @{
+                        Product = $Product
+                        Error   = $_.Exception.Message
+                    }
                     $ProdProviderFailed += $Product
                     Write-Warning "$($Product) will be omitted from the output because of the failure above `n`n"
                 }
@@ -761,18 +929,35 @@ function Invoke-RunRego {
                 $InputFile = Join-Path -Path $OutFolderPath "$($ScubaConfig.OutProviderFileName).json" -ErrorAction 'Stop'
                 $RegoFile = Join-Path -Path $ParentPath -ChildPath "Rego" -ErrorAction 'Stop'
                 $RegoFile = Join-Path -Path $RegoFile -ChildPath "$($BaselineName)Config.rego" -ErrorAction 'Stop'
+                $resolvedOPAPath = if ($ScubaConfig.OPAPath) { $ScubaConfig.OPAPath } else { [ScubaConfig]::ScubaDefault('DefaultOPAPath') }
                 $params = @{
                     'InputFile' = $InputFile;
                     'RegoFile' = $RegoFile;
                     'PackageName' = $Product;
-                    'OPAPath' = if ($ScubaConfig.OPAPath) { $ScubaConfig.OPAPath } else { [ScubaConfig]::ScubaDefault('DefaultOPAPath') }
+                    'OPAPath' = $resolvedOPAPath
+                }
+                Write-ScubaLog -Message "Starting Rego evaluation: $BaselineName" -Level "Debug" -Source "RunRego" -Data @{
+                    Product     = $Product
+                    OPAPath     = $resolvedOPAPath
+                    InputFile   = $InputFile
+                    RegoFile    = $RegoFile
+                    InputExists = (Test-Path $InputFile)
+                    RegoExists  = (Test-Path $RegoFile)
                 }
                 try {
                     $RetVal = Invoke-Rego @params
                     $TestResults += $RetVal
+                    Write-ScubaLog -Message "Rego evaluation succeeded: $BaselineName" -Level "Debug" -Source "RunRego" -Data @{ Product = $Product }
                 }
                 catch {
                     Write-Warning "Error with the $($BaselineName) Rego invocation: $($_.Exception.Message)`n$($_.ScriptStackTrace)"
+                    Write-ScubaLog -Message "Rego evaluation failed: $BaselineName" -Level "Warning" -Source "RunRego" -Data @{
+                        Product   = $Product
+                        OPAPath   = $resolvedOPAPath
+                        InputFile = $InputFile
+                        RegoFile  = $RegoFile
+                        Error     = $_.Exception.Message
+                    }
                     $ProdRegoFailed += $Product
                     Write-Warning "$($Product) will be omitted from the output because of the failure above"
                 }
@@ -1286,6 +1471,15 @@ function Invoke-ReportCreation {
                 }
 
                 $Report = New-Report @CreateReportParams
+                Write-ScubaLog -Message "Report created: $BaselineName" -Level "Info" -Source "ReportCreation" -Data @{
+                    Product  = $Product
+                    Passes   = $Report.Passes
+                    Failures = $Report.Failures
+                    Warnings = $Report.Warnings
+                    Manual   = $Report.Manual
+                    Omits    = $Report.Omits
+                    Errors   = $Report.Errors
+                }
                 $LinkPath = "$($IndividualReportFolderName)/$($BaselineName)Report.html"
                 $LinkClassName = '"individual_reports"' # uses no escape characters
                 $Link = "<a class=$($LinkClassName) href='$($LinkPath)'>$($FullName)</a>"
@@ -1663,8 +1857,8 @@ function Invoke-SCuBACached {
     will prompt you to provide credentials if you want to establish a connection
     to the specified M365 products in the **$ProductNames** variable.
     For most use cases for cached results, leave this variable to be `$false`.
-    Authentication is skipped by default. If you want to run verification with authentication 
-    in the current PowerShell session, set this variable to `$true` to establish a connection. 
+    Authentication is skipped by default. If you want to run verification with authentication
+    in the current PowerShell session, set this variable to `$true` to establish a connection.
     Default is $false.
     .Parameter Version
     Will output the current ScubaGear version to the terminal without running this cmdlet.
@@ -1847,7 +2041,12 @@ function Invoke-SCuBACached {
         [ValidateNotNullOrEmpty()]
         [ValidateSet(0, 13, 18, 36)]
         [int]
-        $NumberOfUUIDCharactersToTruncate = [ScubaConfig]::ScubaDefault('DefaultNumberOfUUIDCharactersToTruncate')
+        $NumberOfUUIDCharactersToTruncate = [ScubaConfig]::ScubaDefault('DefaultNumberOfUUIDCharactersToTruncate'),
+
+        [Parameter(Mandatory = $false, ParameterSetName = 'Configuration')]
+        [Parameter(Mandatory = $false, ParameterSetName = 'Report')]
+        [switch]
+        $DebugScuba
         )
         process {
             $ParentPath = Split-Path $PSScriptRoot -Parent
@@ -1858,6 +2057,9 @@ function Invoke-SCuBACached {
                 Write-Output("SCuBA Gear v$ModuleVersion")
                 return
             }
+
+            # Initialize logging flag - actual initialization happens after output folder is confirmed
+            $Script:ScubaLoggingEnabled = $false
 
             if ($ProductNames -eq '*'){
                 $ProductNames = "teams", "exo", "defender", "aad", "sharepoint", "powerplatform"
@@ -1877,8 +2079,67 @@ function Invoke-SCuBACached {
             $OutFolderPath = $OutPath
             $ProductNames = $ProductNames | Sort-Object -Unique
 
+            # Initialize logging for troubleshooting if DebugScuba is enabled
+            # Logs are placed in a DebugLogs subfolder within the output folder
+            if ($DebugScuba) {
+                try {
+                    # Create debug logs folder within the output folder
+                    $ScubaLogFolder = Join-Path -Path $OutFolderPath -ChildPath "DebugLogs"
+
+                    # Initialize logging WITH tracing for detailed logs, transcript will capture the trace
+                    Initialize-ScubaLogging -LogPath $ScubaLogFolder -EnableTracing -LogLevel "Debug" -EnableTranscript
+
+                    $Script:ScubaLoggingEnabled = $true
+                    Write-Output "ScubaGear DEBUG MODE ENABLED - Detailed logging active"
+                    Write-Output "Log folder: $ScubaLogFolder"
+                    Write-ScubaLog -Message "ScubaGear DEBUG MODE ENABLED - Full troubleshooting logging active (Cached Mode)" -Level "Info" -Source "ScubaCached" -Data @{
+                        Version = $ModuleVersion
+                        ProductNames = ($ProductNames -join ', ')
+                        Environment = $M365Environment
+                        OutputFolder = $OutFolderPath
+                        LogFolder = $ScubaLogFolder
+                        ExportProvider = $ExportProvider
+                        PerformanceNote = "Debug mode will impact performance - use only for troubleshooting"
+                    }
+                    Write-ScubaLog -Message "Output folder confirmed at $OutFolderPath" -Level "Debug" -Source "ScubaCached" -Data @{OutFolderPath = $OutFolderPath}
+
+                    # Log cmdlet invocation details to capture how ScubaGear was invoked
+                    $InvocationParams = @{}
+                    foreach ($key in $PSBoundParameters.Keys) {
+                        # Mask sensitive values for security
+                        if ($key -in @('CertThumbprintParams', 'ClientSecretParams')) {
+                            $InvocationParams[$key] = '***REDACTED***'
+                        }
+                        else {
+                            $InvocationParams[$key] = $PSBoundParameters[$key]
+                        }
+                    }
+                    Write-ScubaLog -Message "Cmdlet invocation captured (Cached Mode)" -Level "Info" -Source "ScubaCached" -Data @{
+                        Command = $MyInvocation.MyCommand.Name
+                        Parameters = $InvocationParams
+                        BoundParameterCount = $PSBoundParameters.Count
+                        InvocationLine = $MyInvocation.Line
+                    }
+
+                    # Capture environment diagnostics using Debug-SCuBA
+                    Write-ScubaLog -Message "Capturing environment diagnostics (Cached Mode)" -Level "Info" -Source "ScubaCached"
+                    try {
+                        Debug-SCuBA -OutPath $ScubaLogFolder -ErrorAction Stop
+                    }
+                    catch {
+                        Write-ScubaLog -Message "Failed to capture environment diagnostics: $_" -Level "Warning" -Source "ScubaCached"
+                    }
+                }
+                catch {
+                    Write-Warning "Failed to initialize ScubaGear debug logging: $_"
+                    Write-Warning "Continuing without advanced logging features..."
+                    $Script:ScubaLoggingEnabled = $false
+                }
+            }
+
             Remove-Resources
             Import-Resources # Imports Providers, RunRego, CreateReport, Connection, Support, Utility
+            Write-ScubaLog -Message "Resources imported successfully" -Level "Debug" -Source "ScubaCached"
 
             # Authenticate - parameters consolidated into a temporary ScubaConfig for cached execution
             $TempScubaConfig = New-Object -Type PSObject -Property @{
@@ -1900,6 +2161,8 @@ function Invoke-SCuBACached {
             }
 
             if ($ExportProvider) {
+                Write-ScubaLog -Message "ExportProvider enabled - will authenticate and export provider data" -Level "Info" -Source "ScubaCached"
+
                 # Check if there is a previous ScubaResults file
                 # delete if found
                 $PreviousResultsFiles = Get-ChildItem -Path $OutPath -Filter "$($OutJsonFileName)*.json"
@@ -1907,11 +2170,19 @@ function Invoke-SCuBACached {
                     $PreviousResultsFiles | ForEach-Object {
                         Remove-Item $_.FullName -Force
                     }
+                    Write-ScubaLog -Message "Removed $($PreviousResultsFiles.Count) previous result file(s)" -Level "Debug" -Source "ScubaCached"
                 }
 
                 # authenticate
+                Write-ScubaLog -Message "Starting product authentication" -Level "Info" -Source "ScubaCached" -Data @{
+                    ProductNames = ($ProductNames -join ', ')
+                    M365Environment = $M365Environment
+                    UsesServicePrincipal = ($null -ne $TempScubaConfig.AppID)
+                }
+
                 $ProdAuthFailed = Invoke-Connection -ScubaConfig $TempScubaConfig
                 if ($ProdAuthFailed.Count -gt 0) {
+                    Write-ScubaLog -Message "Some products failed authentication" -Level "Warning" -Source "ScubaCached" -Data @{FailedProducts = ($ProdAuthFailed -join ', ')}
                     $Difference = Compare-Object $ProductNames -DifferenceObject $ProdAuthFailed -PassThru
                     if (-not $Difference) {
                         throw "All products were unable to establish a connection aborting execution"
@@ -1920,16 +2191,31 @@ function Invoke-SCuBACached {
                         $ProductNames = $Difference
                     }
                 }
+                else {
+                    Write-ScubaLog -Message "All products authenticated successfully" -Level "Info" -Source "ScubaCached"
+                }
+
+                Write-ScubaLog -Message "Retrieving tenant details" -Level "Info" -Source "ScubaCached"
                 $TenantDetails = Get-TenantDetail -ProductNames $ProductNames -M365Environment $M365Environment
 
                 # A new GUID needs to be generated if the provider is run
                 $Guid = New-Guid -ErrorAction 'Stop'
 
+                Write-ScubaLog -Message "Starting provider execution" -Level "Info" -Source "ScubaCached" -Data @{
+                    ProductNames = ($ProductNames -join ', ')
+                    ModuleVersion = $ModuleVersion
+                    Guid = $Guid
+                }
                 Invoke-ProviderList -ScubaConfig $TempScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -Guid $Guid
+                Write-ScubaLog -Message "Provider execution completed" -Level "Info" -Source "ScubaCached"
+            }
+            else {
+                Write-ScubaLog -Message "ExportProvider disabled - using cached provider data" -Level "Info" -Source "ScubaCached"
             }
 
             $ProviderJSONFilePath = Join-Path -Path $OutPath -ChildPath "$($OutProviderFileName).json"
             if (-not (Test-Path $ProviderJSONFilePath)) {
+                Write-ScubaLog -Message "Provider JSON not found as standalone file, extracting from ScubaResults" -Level "Info" -Source "ScubaCached"
                 # When running Invoke-ScubaCached, the provider output might not exist as a stand-alone
                 # file depending on what version of ScubaGear created the output. If the provider output
                 # does not exist as a stand-alone file, create it from the ScubaResults file so the other functions
@@ -1972,7 +2258,14 @@ function Invoke-SCuBACached {
             Write-Debug $ActualSavedLocation
 
             $TenantDetails = $SettingsExport.tenant_details
+
+            Write-ScubaLog -Message "Starting Rego verification" -Level "Info" -Source "ScubaCached" -Data @{
+                ProductNames = ($TempScubaConfig.ProductNames -join ', ')
+            }
             Invoke-RunRego -ScubaConfig $TempScubaConfig -ParentPath $ParentPath -OutFolderPath $OutFolderPath
+            Write-ScubaLog -Message "Rego verification completed" -Level "Info" -Source "ScubaCached"
+
+            Write-ScubaLog -Message "Starting report creation" -Level "Info" -Source "ScubaCached"
             Invoke-ReportCreation -ScubaConfig $TempScubaConfig -TenantDetails $TenantDetails -ModuleVersion $ModuleVersion -OutFolderPath $OutFolderPath -DarkMode:$DarkMode -Quiet:$Quiet
 
             $FullNameParams = @{
@@ -2005,6 +2298,20 @@ function Invoke-SCuBACached {
                 'OutActionPlanFileName' = $TempScubaConfig.OutActionPlanFileName;
             }
             ConvertTo-ResultsCsv @CsvParams
+
+            # Clean up debug logging module
+            if ($DebugScuba -and $Script:ScubaLoggingEnabled) {
+                try {
+                    Write-ScubaLog -Message "ScubaGear execution completed successfully (Cached Mode)" -Level "Info" -Source "ScubaCached"
+                    Write-ScubaLog -Message "Stopping logging and cleanup" -Level "Info" -Source "ScubaCached"
+                    Stop-ScubaLogging
+                    Write-Output "`nScubaGear debug logging completed"
+                    Write-Output "Debug logs saved to: $(Join-Path -Path $OutFolderPath -ChildPath 'DebugLogs')"
+                }
+                catch {
+                    Write-Warning "Error during logging cleanup: $_"
+                }
+            }
         }
     }
 
